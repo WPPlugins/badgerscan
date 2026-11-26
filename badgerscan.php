@@ -3,7 +3,7 @@
  * Plugin Name:       BadgerScan
  * Plugin URI:        https://badgerscan.cyberbadger.ca/pro
  * Description:       Authenticated WordPress security scan: exact plugin, theme and core versions plus admin, configuration, and exposure checks, scored into a plain-English grade. Read-only. Connect a BadgerScan account for the combined outside-plus-inside grade, scan history, email alerts, and the specific CVEs.
- * Version:           0.5.27
+ * Version:           0.5.28
  * Requires at least: 5.8
  * Requires PHP:      7.4
  * Author:            CyberBadger
@@ -28,7 +28,7 @@ if (!defined('ABSPATH')) {
     exit; // No direct access.
 }
 
-define('BADGERSCAN_PRO_VERSION', '0.5.27');
+define('BADGERSCAN_PRO_VERSION', '0.5.28');
 
 /** Where to send findings. Override with define('BADGERSCAN_API', '...') in wp-config.php for dev. */
 function badgerscan_api_base() {
@@ -788,13 +788,14 @@ function badgerscan_collect_findings() {
     if ($exposed) {
         // "Exposed files" (not "Exposure") so it doesn't collide with the external scan's "Exposure" category
         // (harvestable info: emails/WHOIS/user enumeration) in the combined report's by-category view.
-        // From inside we can only see that the file EXISTS in the web root. Whether your server actually
-        // serves it is the server's decision, which only the outside scan observes, so say what we saw.
+        // From inside we can only see that the file EXISTS in the web root. Unlike readme.html, the outside
+        // scan does not request these paths, so nothing confirms whether the server serves them: say only
+        // what we saw.
         // Severity stays high regardless: a credentials file sitting in the web root is a latent exposure
         // that one config change or host migration turns into a real one.
         $add('Exposed files', count($exposed) . ' sensitive file(s) present in your web root', 'high', 'fail',
-            'Found: ' . implode(', ', $exposed) . '. Whether a visitor can actually fetch them depends on '
-            . 'your web server rules, which the full outside scan checks.',
+            'Found: ' . implode(', ', $exposed) . '. We can see these files exist, but we do not try to '
+            . 'download them from outside, so whether a visitor can fetch them depends on your web server rules.',
             'Move these outside the public web root, or delete them. They can hold credentials, so relying '
             . 'on a server rule to hide them is not enough on its own.');
     }

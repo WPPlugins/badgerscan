@@ -2,9 +2,9 @@
 Contributors: cyberbadger
 Tags: security, vulnerability, hardening, scanner, malware
 Requires at least: 5.8
-Tested up to: 7.0
+Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 0.5.27
+Stable tag: 0.5.28
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -50,7 +50,7 @@ CyberBadger, who make BadgerScan, also do the fixing for people who would rather
 1. In your WordPress dashboard, go to Plugins, then Add New, then Upload Plugin, and choose the BadgerScan .zip file. (Or copy the `badgerscan` folder into `wp-content/plugins/` over SFTP.)
 2. Activate BadgerScan from the Plugins screen.
 3. Open the BadgerScan item in your wp-admin menu and click Run security scan. Your grade and findings appear in a minute or two. No account is required.
-4. Optional: create an account at https://badgerscan.cyberbadger.ca/account, copy your connect key, and paste it into the BadgerScan screen to add the combined outside-plus-inside grade, scan history, alerts, and the specific CVEs for your versions.
+4. Optional: create an account at https://badgerscan.cyberbadger.ca/account, add this site there to get its connect key, and paste it into the BadgerScan screen to add the combined outside-plus-inside grade, scan history, alerts, and the specific CVEs for your versions.
 
 == External services / Privacy ==
 
@@ -85,7 +85,7 @@ Only read-only findings (versions, counts, and flags) plus your site URL, sent t
 
 = How do I connect my account? =
 
-Create a free account at https://badgerscan.cyberbadger.ca/account, copy your connect key, and paste it into the BadgerScan screen in wp-admin.
+Create a free account at https://badgerscan.cyberbadger.ca/account, add this site to get its connect key (each site has its own), and paste it into the BadgerScan screen in wp-admin.
 
 == Screenshots ==
 
@@ -94,6 +94,9 @@ Create a free account at https://badgerscan.cyberbadger.ca/account, copy your co
 3. The scan screen in wp-admin: a clear "what gets sent" disclosure before any scan, plus your connected-account status.
 
 == Changelog ==
+
+= 0.5.28 =
+* Corrected the sensitive-files finding. It said the outside scan checks whether those files can be downloaded, but the outside scan does not request them. The finding now says only what the plugin can see: the files exist in your web root. The severity is unchanged.
 
 = 0.5.27 =
 * Internal: restored a code-analysis annotation that was dropped in 0.5.23, so the bounded execution-time guard no longer shows up as an unexplained warning in WordPress's Plugin Check.

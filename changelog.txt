@@ -4,6 +4,9 @@ BadgerScan changelog
 The readme.txt changelog keeps only the most recent releases, as the WordPress.org plugin
 guidelines ask. This file is the complete history.
 
+= 0.5.28 =
+* Corrected the sensitive-files finding. It said the outside scan checks whether those files can be downloaded, but the outside scan does not request them. The finding now says only what the plugin can see: the files exist in your web root. The severity is unchanged.
+
 = 0.5.27 =
 * Internal: restored a code-analysis annotation that was dropped in 0.5.23, so the bounded execution-time guard no longer shows up as an unexplained warning in WordPress's Plugin Check.
 
