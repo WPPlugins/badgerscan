@@ -4,6 +4,24 @@ BadgerScan changelog
 The readme.txt changelog keeps only the most recent releases, as the WordPress.org plugin
 guidelines ask. This file is the complete history.
 
+= 0.5.29 =
+* Security hardening from a full audit of the plugin. Nothing was reachable by visitors, subscribers or other sites. These changes close ways an attacker who already has a foothold on a site could hide from the scan, and tighten how the plugin talks to the BadgerScan service.
+* The core integrity check now covers every core file. It used to stop after 2,500 files, which left about 300 (some in wp-admin) unchecked while still reporting a pass.
+* New: PHP files inside wp-admin or wp-includes that are not part of WordPress are now reported. A backdoor added next to the core files never showed up as a modified core file. Leftovers from an older release are a warning; only code that runs what a visitor sends it is critical.
+* Core checksums now come from the language package WordPress was installed from, not the site's display language, so a site whose language was changed after install no longer gets a false "core files do not match".
+* A core file replaced by something that is not a regular file can no longer stall the integrity check.
+* Core checksums are now accepted only over a verified HTTPS connection. When they cannot be fetched, the scan says so instead of skipping the check silently.
+* The uploads check now reads every PHP file in full, including ones named index.php. It recognises more PHP file extensions (including double ones such as shell.php.jpg), matches backdoor code whatever its capitalisation, spacing or comments, and flags .htaccess or .user.ini files that make uploads run as code. A suspicious file no longer hides the count of other PHP files, and ordinary JavaScript or text that merely mentions a function name is no longer flagged.
+* Folders in uploads, wp-admin or wp-includes that the scan cannot read are now reported instead of being skipped silently.
+* A special file such as a named pipe in the uploads folder can no longer stall a scan.
+* Requests to the BadgerScan service now always verify its certificate, even if another plugin switches certificate checks off, and never follow a redirect, so your connect key only ever goes to the BadgerScan service.
+* On multisite, the BadgerScan screen now says when automatic scans are paused and how to turn them back on.
+* A re-scan requested from your dashboard now runs at most once every 30 minutes.
+* On multisite, only network administrators can run scans or connect an account, because the scan covers the whole network. Automatic scans on sites a sub-site administrator set up pause until a network administrator runs a scan once.
+* A very long file path or version string can no longer make the whole scan fail.
+* Each site now has its own connect key, from your BadgerScan dashboard. The screen explains when a key belongs to a different site, or when an old account-wide key cannot add a new site.
+* A subscriber account that happens to be named "admin" is no longer flagged.
+
 = 0.5.28 =
 * Corrected the sensitive-files finding. It said the outside scan checks whether those files can be downloaded, but the outside scan does not request them. The finding now says only what the plugin can see: the files exist in your web root. The severity is unchanged.
 

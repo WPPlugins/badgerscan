@@ -4,7 +4,7 @@ Tags: security, vulnerability, hardening, scanner, malware
 Requires at least: 5.8
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 0.5.28
+Stable tag: 0.5.29
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -56,7 +56,7 @@ CyberBadger, who make BadgerScan, also do the fixing for people who would rather
 
 BadgerScan relies on the BadgerScan service operated by CyberBadger (https://badgerscan.cyberbadger.ca) to score your scan and, if you connect an account, to store your history and send reports.
 
-* **What is sent:** your site URL, the plugin version, the WordPress core/plugin/theme versions and counts, the configuration and exposure flags listed above, and the file names of any suspicious or modified files we flag. If you have connected an account, your connect key.
+* **What is sent:** your site URL, the plugin version, the WordPress core/plugin/theme versions and counts, the configuration and exposure flags listed above, and the file names of any suspicious, modified, or out-of-place files we flag (for example a PHP file in your uploads folder). If you have connected an account, your connect key.
 * **What is never sent:** post or page content, usernames in bulk, passwords, or other personal data.
 * **When:** when you run a scan. That means a manual click, or the automatic daily scan once you have consented by running your first scan. Never on install, and never before you consent. You can switch this off on the BadgerScan screen at any time; that stops the daily scan and the polling below.
 * **Polling (connected accounts only):** if you have connected an account, the plugin also asks the service every 15 minutes whether you have requested a re-scan from your dashboard. That request sends your site address, the plugin version, and your connect key, and nothing else. It runs a scan only if you asked for one, and it stops entirely if you switch automatic contact off.
@@ -94,6 +94,24 @@ Create a free account at https://badgerscan.cyberbadger.ca/account, add this sit
 3. The scan screen in wp-admin: a clear "what gets sent" disclosure before any scan, plus your connected-account status.
 
 == Changelog ==
+
+= 0.5.29 =
+* Security hardening from a full audit of the plugin. Nothing was reachable by visitors, subscribers or other sites. These changes close ways an attacker who already has a foothold on a site could hide from the scan, and tighten how the plugin talks to the BadgerScan service.
+* The core integrity check now covers every core file. It used to stop after 2,500 files, which left about 300 (some in wp-admin) unchecked while still reporting a pass.
+* New: PHP files inside wp-admin or wp-includes that are not part of WordPress are now reported. A backdoor added next to the core files never showed up as a modified core file. Leftovers from an older release are a warning; only code that runs what a visitor sends it is critical.
+* Core checksums now come from the language package WordPress was installed from, not the site's display language, so a site whose language was changed after install no longer gets a false "core files do not match".
+* A core file replaced by something that is not a regular file can no longer stall the integrity check.
+* Core checksums are now accepted only over a verified HTTPS connection. When they cannot be fetched, the scan says so instead of skipping the check silently.
+* The uploads check now reads every PHP file in full, including ones named index.php. It recognises more PHP file extensions (including double ones such as shell.php.jpg), matches backdoor code whatever its capitalisation, spacing or comments, and flags .htaccess or .user.ini files that make uploads run as code. A suspicious file no longer hides the count of other PHP files, and ordinary JavaScript or text that merely mentions a function name is no longer flagged.
+* Folders in uploads, wp-admin or wp-includes that the scan cannot read are now reported instead of being skipped silently.
+* A special file such as a named pipe in the uploads folder can no longer stall a scan.
+* Requests to the BadgerScan service now always verify its certificate, even if another plugin switches certificate checks off, and never follow a redirect, so your connect key only ever goes to the BadgerScan service.
+* On multisite, the BadgerScan screen now says when automatic scans are paused and how to turn them back on.
+* A re-scan requested from your dashboard now runs at most once every 30 minutes.
+* On multisite, only network administrators can run scans or connect an account, because the scan covers the whole network. Automatic scans on sites a sub-site administrator set up pause until a network administrator runs a scan once.
+* A very long file path or version string can no longer make the whole scan fail.
+* Each site now has its own connect key, from your BadgerScan dashboard. The screen explains when a key belongs to a different site, or when an old account-wide key cannot add a new site.
+* A subscriber account that happens to be named "admin" is no longer flagged.
 
 = 0.5.28 =
 * Corrected the sensitive-files finding. It said the outside scan checks whether those files can be downloaded, but the outside scan does not request them. The finding now says only what the plugin can see: the files exist in your web root. The severity is unchanged.
@@ -156,13 +174,5 @@ Create a free account at https://badgerscan.cyberbadger.ca/account, add this sit
 
 = 0.5.15 =
 * The core integrity check no longer raises a false "core files do not match" alarm while a WordPress update is installing. A core update briefly leaves your site a mix of two releases, which used to look like modified files for a scan run in that moment. The check now confirms each changed file against the official checksums for both your current version and the version being installed: if every change matches the incoming release it reports "core update in progress" and invites a re-scan, while a file that matches no official release still surfaces as a critical finding. The decision is based only on WordPress.org's official checksums, never on any local file, so it cannot be tricked into staying quiet.
-
-= 0.5.14 =
-* wp-admin now shows the right grade for your plan. With a connected Pro account, it shows the same combined inside and outside grade as your dashboard, because the outside scan now runs as part of the scan. Without one, it shows your inside grade, clearly labeled, and no longer over-reports A+ by skipping the hardening checks (HSTS, DMARC, two-factor) that only the full scan confirms.
-* More accurate HTTPS check. The grade now follows your site's canonical address (Site and Home URL) rather than how you happen to be viewing wp-admin, so browsing the dashboard over https no longer hides a site that still serves visitors over plain HTTP.
-* The HTTPS finding no longer tells you to install a certificate when it simply could not reach your site over https to check (for example when outbound requests are blocked from your server). It now separates three cases: you have a certificate and only need to enforce it, a certificate responded but is not valid (expired, self-signed, or for the wrong domain), and https could not be confirmed from here.
-* Clearer account message: if your BadgerScan account is already at its site limit, connecting a new site now says so plainly instead of showing a generic "connect key was not recognized" error.
-* The connect / account panel now stays visible if a scan can't reach the service, so a temporary error no longer hides your connection status.
-* Widened login-protection detection (WP Cerber, Shield Security) so more hardened sites are recognized.
 
 Older entries have moved to changelog.txt, which ships with the plugin.

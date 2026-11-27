@@ -3,7 +3,7 @@
  * Plugin Name:       BadgerScan
  * Plugin URI:        https://badgerscan.cyberbadger.ca/pro
  * Description:       Authenticated WordPress security scan: exact plugin, theme and core versions plus admin, configuration, and exposure checks, scored into a plain-English grade. Read-only. Connect a BadgerScan account for the combined outside-plus-inside grade, scan history, email alerts, and the specific CVEs.
- * Version:           0.5.28
+ * Version:           0.5.29
  * Requires at least: 5.8
  * Requires PHP:      7.4
  * Author:            CyberBadger
@@ -28,12 +28,138 @@ if (!defined('ABSPATH')) {
     exit; // No direct access.
 }
 
-define('BADGERSCAN_PRO_VERSION', '0.5.28');
+define('BADGERSCAN_PRO_VERSION', '0.5.29');
 
-/** Where to send findings. Override with define('BADGERSCAN_API', '...') in wp-config.php for dev. */
+/**
+ * Where to send findings. Override with define('BADGERSCAN_API', '...') in wp-config.php for dev. The connect
+ * key travels to this address, so it must be https; plain http is accepted only for a local or private dev
+ * host. Anything else falls back to the real service rather than sending the key in cleartext.
+ */
 function badgerscan_api_base() {
     $default = defined('BADGERSCAN_API') ? BADGERSCAN_API : 'https://badgerscan.cyberbadger.ca';
-    return rtrim(apply_filters('badgerscan_api_base', $default), '/');
+    $base = rtrim((string) apply_filters('badgerscan_api_base', $default), '/');
+    $scheme = strtolower((string) wp_parse_url($base, PHP_URL_SCHEME));
+    $host = (string) wp_parse_url($base, PHP_URL_HOST);
+    if ($host !== '' && ($scheme === 'https' || ($scheme === 'http' && badgerscan_is_local_host($host)))) {
+        return $base;
+    }
+    return 'https://badgerscan.cyberbadger.ca';
+}
+
+/** The CA bundle WordPress itself verifies against. */
+function badgerscan_ca_bundle() {
+    return ABSPATH . WPINC . '/certificates/ca-bundle.crt';
+}
+
+/**
+ * Run $fn with every request to an address starting $prefix forced to verify TLS and follow no redirects,
+ * and with the same address over plain http refused outright.
+ *
+ * Used for the two kinds of request this plugin cannot afford to have quietly weakened:
+ *   - calls to the BadgerScan service, which carry the connect key. Another plugin's global
+ *     add_filter('https_ssl_verify', '__return_false') would otherwise switch certificate checks off for
+ *     them, and a 3xx would make WordPress re-send the key (header and body) to wherever Location points,
+ *     including plain http and the site's own private network.
+ *   - WordPress core's checksum download. Core retries over plain http when https fails, so an on-path
+ *     attacker could reset TLS and then serve hashes that match a backdoored file.
+ * A 3xx now comes back as an ordinary response, which the callers treat as an error.
+ */
+function badgerscan_strict_http($prefix, $fn) {
+    $match = function ($url) use ($prefix) {
+        return is_string($url) && stripos($url, $prefix) === 0;
+    };
+    $http = preg_replace('~^https://~i', 'http://', $prefix);
+    $force_args = function ($args, $url) use ($match) {
+        if ($match($url)) {
+            $args['sslverify'] = true;
+            $args['sslcertificates'] = badgerscan_ca_bundle();   // not a bundle another plugin swapped in
+            $args['redirection'] = 0;
+        }
+        return $args;
+    };
+    // Some plugins switch verification off at the cURL level instead. Put it back for these URLs only.
+    $force_curl = function ($handle, $args, $url) use ($match) {
+        if ($match($url) && function_exists('curl_setopt')) {
+            // phpcs:ignore WordPress.WP.AlternativeFunctions.curl_curl_setopt -- inside WordPress's own http_api_curl hook, re-enabling certificate checks another plugin may have switched off; there is no WP API for this.
+            curl_setopt($handle, CURLOPT_SSL_VERIFYPEER, true);
+            // phpcs:ignore WordPress.WP.AlternativeFunctions.curl_curl_setopt -- as above.
+            curl_setopt($handle, CURLOPT_SSL_VERIFYHOST, 2);
+            // phpcs:ignore WordPress.WP.AlternativeFunctions.curl_curl_setopt -- as above: WordPress's own CA bundle, not one swapped in at this layer.
+            curl_setopt($handle, CURLOPT_CAINFO, badgerscan_ca_bundle());
+        }
+    };
+    $force_verify = function ($verify, $url = '') use ($match) {
+        return ($match($url) && !$verify) ? badgerscan_ca_bundle() : $verify;
+    };
+    $refuse_http = function ($pre, $args, $url) use ($http, $prefix) {
+        if ($http !== $prefix && is_string($url) && stripos($url, $http) === 0) {
+            return new WP_Error('badgerscan_https_only', 'Refused a plain-http request to ' . $http);
+        }
+        return $pre;
+    };
+    add_filter('http_request_args', $force_args, PHP_INT_MAX, 2);
+    add_filter('https_ssl_verify', $force_verify, PHP_INT_MAX, 2);
+    add_filter('pre_http_request', $refuse_http, PHP_INT_MAX, 3);
+    add_action('http_api_curl', $force_curl, PHP_INT_MAX, 3);
+    try {
+        return $fn();
+    } finally {
+        remove_filter('http_request_args', $force_args, PHP_INT_MAX);
+        remove_filter('https_ssl_verify', $force_verify, PHP_INT_MAX);
+        remove_filter('pre_http_request', $refuse_http, PHP_INT_MAX);
+        remove_action('http_api_curl', $force_curl, PHP_INT_MAX);
+    }
+}
+
+/** A request to the BadgerScan service: TLS verified, no redirects (see badgerscan_strict_http). */
+function badgerscan_service_request($method, $path, $args) {
+    $base = badgerscan_api_base();
+    $url = $base . $path;
+    $args['method'] = $method;
+    $args['redirection'] = 0;
+    if (stripos($url, 'https://') === 0) {
+        $args['sslverify'] = true;
+    }
+    return badgerscan_strict_http($base . '/api/', function () use ($url, $args) {
+        return wp_remote_request($url, $args);
+    });
+}
+
+/**
+ * Who may run scans and change the connection. On multisite, a site's scan reads network-wide state (every
+ * installed plugin and theme, core files, wp-config flags, the web root, and on the main site every
+ * sub-site's uploads), so it is for network admins only, never a single sub-site's administrator.
+ */
+function badgerscan_cap() {
+    return (function_exists('is_multisite') && is_multisite()) ? 'manage_network_options' : 'manage_options';
+}
+
+/**
+ * May the plugin contact the service on its own (daily scan, 15-minute poll)? Needs recorded consent and
+ * automatic contact left on. On multisite the consent must have come from a network admin: before 0.5.29 a
+ * sub-site administrator could give it, so sites set up that way stay paused until a network admin runs
+ * a scan once.
+ */
+function badgerscan_auto_contact_allowed() {
+    if (!get_option('badgerscan_consent') || !get_option('badgerscan_auto_daily', 1)) {
+        return false;
+    }
+    if (function_exists('is_multisite') && is_multisite() && !get_option('badgerscan_consent_network')) {
+        return false;
+    }
+    return true;
+}
+
+/** Clip text to $max characters (the service's own field limits), marking the cut. */
+function badgerscan_clip($text, $max) {
+    $text = (string) $text;
+    if (strlen($text) <= $max) {   // bytes >= characters, so this is always within the limit
+        return $text;
+    }
+    if (function_exists('mb_substr')) {
+        return mb_substr($text, 0, $max - 1, 'UTF-8') . "\u{2026}";
+    }
+    return substr($text, 0, $max - 3) . '...';
 }
 
 // --------------------------------------------------------------------------- scheduled scan
@@ -100,7 +226,7 @@ add_action('badgerscan_daily_scan', function () {
     // plugin feature (Guideline 5). Consent is a different matter and stays required, because the scan
     // contacts an external service (Guideline 7) -- and it must be WITHDRAWABLE, which is what the
     // badgerscan_auto_daily option is: an off switch on the settings screen. Default on once consented.
-    if (!get_option('badgerscan_consent') || !get_option('badgerscan_auto_daily', 1)) {
+    if (!badgerscan_auto_contact_allowed()) {
         return;
     }
     badgerscan_run_scan();   // the service keeps the result; nothing local reads it back
@@ -115,20 +241,30 @@ add_action('badgerscan_poll_rescan', function () {
     $key = get_option('badgerscan_connect_key', '');
     // badgerscan_auto_daily governs ALL automatic contact, not just the daily scan: switching it off must
     // stop this 15-minute poll too, or the user would still be making ~96 requests a day after opting out.
-    if (!$key || !get_option('badgerscan_consent') || !get_option('badgerscan_auto_daily', 1)) {
+    if (!$key || !badgerscan_auto_contact_allowed()) {
         return;
     }
-    $url = add_query_arg(array('url' => home_url(), 'v' => BADGERSCAN_PRO_VERSION), badgerscan_api_base() . '/api/scan/wordpress/pending');
-    $resp = wp_remote_get($url, array(
+    // add_query_arg() does not encode values, so encode them here: a home URL with & or # in it must not be
+    // able to add or cut parameters.
+    $query = '?url=' . rawurlencode(home_url()) . '&v=' . rawurlencode(BADGERSCAN_PRO_VERSION);
+    $resp = badgerscan_service_request('GET', '/api/scan/wordpress/pending' . $query, array(
         'timeout' => 10,
         'limit_response_size' => 16 * 1024,   // the body is a tiny {"rescan":bool}; cap it hard regardless
         'headers' => array('X-Connect-Key' => $key),   // in a header, never the URL (stays out of access logs)
     ));
-    if (is_wp_error($resp)) {
+    if (is_wp_error($resp) || (int) wp_remote_retrieve_response_code($resp) !== 200) {
         return;
     }
     $data = json_decode(wp_remote_retrieve_body($resp), true, 8);
     if (is_array($data) && !empty($data['rescan'])) {
+        // At most one queued re-scan per half hour, whatever the service says: a compromised or buggy service
+        // must not be able to make every connected site run a full scan every 15 minutes. The request stays
+        // queued on the dashboard, so a skipped one simply runs at a later poll.
+        $last = (int) get_option('badgerscan_last_queued_scan', 0);
+        if ($last > 0 && time() - $last < 30 * MINUTE_IN_SECONDS) {
+            return;
+        }
+        update_option('badgerscan_last_queued_scan', time(), false);
         badgerscan_run_scan(true);   // a rescan: only this clears the queued flag server-side
     }
 });
@@ -140,7 +276,7 @@ add_action('admin_menu', function () {
     // below are enqueued against it, and a guessed name that turned out wrong would silently leave the
     // page unstyled.
     $GLOBALS['badgerscan_page_hook'] = add_menu_page(
-        'BadgerScan', 'BadgerScan', 'manage_options', 'badgerscan',
+        'BadgerScan', 'BadgerScan', badgerscan_cap(), 'badgerscan',
         'badgerscan_render_page', 'dashicons-shield', 81
     );
 });
@@ -191,7 +327,7 @@ add_action('admin_enqueue_scripts', function ($hook) {
 // --------------------------------------------------------------------------- run-scan handler
 
 add_action('admin_post_badgerscan_scan', function () {
-    if (!current_user_can('manage_options')) {
+    if (!current_user_can(badgerscan_cap())) {
         wp_die('You do not have permission to run a scan.', '', array('response' => 403));
     }
     check_admin_referer('badgerscan_scan');
@@ -200,6 +336,9 @@ add_action('admin_post_badgerscan_scan', function () {
     // disclosure shown right above it. Record it (off autoload) so the daily Pro scan on a connected site is
     // covered by the same consent.
     update_option('badgerscan_consent', time(), false);
+    if (function_exists('is_multisite') && is_multisite()) {
+        update_option('badgerscan_consent_network', 1, false);   // given by a network admin (badgerscan_cap)
+    }
     // The daily-scan preference rides on the same submit. Unticking it withdraws consent for recurring
     // transmission outright, rather than leaving a consent flag set with nothing acting on it.
     // ONLY the scan form renders the daily-scan checkbox, and an unticked checkbox is simply absent from
@@ -249,6 +388,11 @@ function badgerscan_s($arr, $key) {
 function badgerscan_is_local_host($host) {
     $host = strtolower(trim((string) $host, " \t\n\r\0\x0B[]"));
     if ($host === '' || $host === 'localhost') { return true; }
+    // An IPv4-mapped IPv6 address (::ffff:8.8.8.8) is judged as the IPv4 address it carries; PHP otherwise
+    // counts the whole ::ffff:0:0/96 block as reserved, which would make any public IPv4 look local.
+    if (stripos($host, '::ffff:') === 0 && filter_var(substr($host, 7), FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) {
+        $host = substr($host, 7);
+    }
     // Numeric IP: reject anything that is a routable, public address.
     if (filter_var($host, FILTER_VALIDATE_IP)) {
         return !filter_var($host, FILTER_VALIDATE_IP,
@@ -307,6 +451,10 @@ function badgerscan_sanitize_result($data) {
         // "inside" = the inside-only grade (free, or a Pro scan whose outside half didn't finish in time).
         'grade_scope'   => (isset($data['grade_scope']) && $data['grade_scope'] === 'combined') ? 'combined' : 'inside',
         'at_site_cap'   => !empty($data['at_site_cap']),   // valid key, but this NEW site hit the plan's site limit
+        // Per-site keys (service, Nov 2026): the key is real but issued for another site, or it is the old
+        // account-wide key, which can no longer add a site. Either way the scan was not saved.
+        'key_other_site' => !empty($data['key_for_other_site']),
+        'legacy_new_site' => !empty($data['legacy_key_new_site']),
         'site_limit'    => (isset($data['site_limit']) && is_numeric($data['site_limit'])) ? intval($data['site_limit']) : 0,
         'account_email' => badgerscan_s($data, 'account_email'),   // which account it saved to
         'categories'    => $clean_cats,
@@ -316,19 +464,19 @@ function badgerscan_sanitize_result($data) {
 /** Collect findings, send them to the BadgerScan backend, return the scored result (or an error). */
 function badgerscan_run_scan($is_rescan = false) {
     // A wp-cron scan must not half-finish on a short max_execution_time. Bounded, not unlimited: the scan
-    // makes one remote call with a 45s timeout, so 120s is ample and we never remove a host's execution cap
+    // checks for updates, fetches WordPress.org's checksums, walks uploads for up to 25s and makes one 45s remote call, so 240s covers even a server whose outbound requests all time out and we never remove a host's execution cap
     // outright. Suppressed with @ so a hosting policy that disables the function is not fatal. Only the cron
     // path ignores a disconnect, where there is no user to disconnect; on the admin path an abandoned
     // request should be allowed to die.
     // BOTH sniffs fire on this one line and both codes must be named: Squiz flags the function, WordPress
     // flags the @. Naming only one leaves the other reported.
-    // phpcs:ignore Squiz.PHP.DiscouragedFunctions.Discouraged, WordPress.PHP.NoSilencedErrors.Discouraged -- bounded 120s cap for a wp-cron scan; @ because some hosts disable the function and that must not be fatal.
-    @set_time_limit(120);
+    // phpcs:ignore Squiz.PHP.DiscouragedFunctions.Discouraged, WordPress.PHP.NoSilencedErrors.Discouraged -- bounded 240s cap for a wp-cron scan; @ because some hosts disable the function and that must not be fatal.
+    @set_time_limit(240);
     if (function_exists('wp_doing_cron') && wp_doing_cron()) {
         ignore_user_abort(true);
     }
     list($findings, $core_version, $inventory) = badgerscan_collect_findings();
-    $resp = wp_remote_post(badgerscan_api_base() . '/api/scan/wordpress', array(
+    $resp = badgerscan_service_request('POST', '/api/scan/wordpress', array(
         'timeout' => 45,   // the backend runs a same-time external scan too; leave generous headroom
         'limit_response_size' => 512 * 1024,   // never read more than 512KB from the service into memory
         'headers' => array('content-type' => 'application/json'),
@@ -378,13 +526,15 @@ function badgerscan_run_scan($is_rescan = false) {
  * @param array      $reported  rel-path => md5 map for the version WordPress reports it is running.
  * @param array|null $target    rel-path => md5 map for the pending-update target, or null if none/unknown.
  * @param string     $abspath   the install root (ABSPATH) to resolve each relative path under.
- * @return array{modified: string[], shifted: int, checked: int}  modified = matched no official release;
- *         shifted = matched the update target instead (benign mid-update); checked = files actually hashed.
+ * @return array{modified: string[], shifted: int, checked: int, complete: bool}  modified = matched no
+ *         official release; shifted = matched the update target instead (benign mid-update); checked = files
+ *         actually hashed; complete = every listed file was considered (false only past the safety bound).
  */
 function badgerscan_reconcile_core($reported, $target, $abspath) {
     $modified = array();
     $shifted = 0;
     $checked = 0;
+    $complete = true;
     foreach ($reported as $rel => $md5) {
         $rel = (string) $rel;
         // The keys come from the WP.org checksum API (a remote response): never let one escape the install
@@ -397,9 +547,21 @@ function badgerscan_reconcile_core($reported, $target, $abspath) {
         }
         $path = $abspath . $rel;
         if (!is_string($md5) || !file_exists($path)) {
-            continue;
+            continue;   // a missing core file is not a backdoor
         }
         $checked++;
+        // Only a regular file of sane size is hashed. A named pipe in place of a listed file (license.txt)
+        // would block md5_file() for good, and a huge sparse file would eat the whole time budget; either
+        // one in place of a core file is tampering in itself. The bound is far above any real core file
+        // (WordPress 7.2's largest, the vips image worker, is 14 MB).
+        // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- a vanished file is skipped, not fatal.
+        if (!is_file($path) || @filesize($path) > 64 * 1024 * 1024) {
+            $modified[] = $rel;
+            if (count($modified) >= 25) {
+                break;
+            }
+            continue;
+        }
         // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_md5_file, WordPress.PHP.NoSilencedErrors.Discouraged -- hashing a core file to compare against WordPress.org's checksums; WP_Filesystem has no hash API and an unreadable file must be skipped, not fatal.
         $actual = @md5_file($path);
         if ($actual !== $md5) {
@@ -411,12 +573,124 @@ function badgerscan_reconcile_core($reported, $target, $abspath) {
                 $modified[] = $rel;     // matches no official release we checked: genuinely suspicious
             }
         }
-        // Bounded work: stop once we have a clear compromise signal or have hashed the whole core tree.
-        if ($checked >= 2500 || count($modified) >= 25) {
+        // Stop early once there is a clear compromise signal. Otherwise hash the WHOLE list: a real core is
+        // about 3,000 files, and the old 2,500 cap left ~300 of them (wp-admin/includes/plugin.php among
+        // them) unchecked while still reporting a pass. The 20,000 bound is only a safety net, and hitting
+        // it means the result is partial, never a pass.
+        if (count($modified) >= 25) {
+            break;
+        }
+        if ($checked >= 20000) {
+            $complete = false;
             break;
         }
     }
-    return array('modified' => $modified, 'shifted' => $shifted, 'checked' => $checked);
+    return array('modified' => $modified, 'shifted' => $shifted, 'checked' => $checked, 'complete' => $complete);
+}
+
+/**
+ * Keep only well-formed checksum entries: a relative path of ordinary characters and a 32-hex md5. Anything
+ * else (a NUL byte, a path with odd characters, a non-string hash) is dropped before it reaches the
+ * filesystem. Returns null when nothing usable is left.
+ */
+function badgerscan_valid_checksums($sums) {
+    if (!is_array($sums)) {
+        return null;
+    }
+    $out = array();
+    foreach ($sums as $rel => $md5) {
+        $rel = (string) $rel;
+        if (is_string($md5) && preg_match('~^[A-Za-z0-9._/-]{1,255}$~', $rel) && preg_match('~^[a-f0-9]{32}$~', $md5)) {
+            $out[$rel] = $md5;
+        }
+    }
+    return $out ? $out : null;
+}
+
+/**
+ * WordPress.org's checksums for a core release, fetched through core's own get_core_checksums() but only
+ * over verified https (core would otherwise fall back to plain http when https fails). Returns null when
+ * they could not be fetched or none are published for this version (e.g. a nightly build).
+ */
+function badgerscan_core_checksums($version, $locale) {
+    if (!function_exists('get_core_checksums') || !$version) {
+        return null;
+    }
+    $sums = badgerscan_strict_http('https://api.wordpress.org/core/checksums/', function () use ($version, $locale) {
+        return get_core_checksums($version, $locale);
+    });
+    return badgerscan_valid_checksums($sums);
+}
+
+/**
+ * PHP files inside wp-admin and wp-includes that are NOT part of WordPress: a backdoor dropped next to core
+ * files never shows up as a "modified" core file, because it is not on WordPress.org's list at all. Pure
+ * filesystem logic (no WordPress calls) so it is unit-testable.
+ *
+ * @param string     $abspath   the install root (trailing slash).
+ * @param array      $reported  rel-path => md5 for the running version.
+ * @param array|null $target    rel-path => md5 for a pending update target (its new files are not extras).
+ * @param float|null $deadline  microtime(true) value after which the walk stops (default: 20 s from now).
+ * Only a STRONG match (request input fed to execution, an eval of an encoded blob) or an oversize file is
+ * "malicious": WordPress's own code calls eval, shell_exec, gzinflate and friends (PclZip, getID3, Requests,
+ * Text_Diff), so a leftover from an older release, or an editor backup such as file.php.bak, must not read
+ * as a backdoor just for containing those names.
+ *
+ * @return array{files: string[], malicious: string[], unreadable: string[], complete: bool}
+ */
+function badgerscan_unknown_core_files($abspath, $reported, $target, $deadline = null) {
+    $deadline = ($deadline === null) ? microtime(true) + 20 : $deadline;
+    $files = array();
+    $malicious = array();
+    $unreadable = array();
+    $complete = true;
+    $seen = 0;
+    foreach (array('wp-admin', 'wp-includes') as $dir) {
+        if (!is_dir($abspath . $dir)) {
+            continue;
+        }
+        try {
+            $it = new RecursiveIteratorIterator(
+                new RecursiveDirectoryIterator($abspath . $dir, FilesystemIterator::SKIP_DOTS),
+                RecursiveIteratorIterator::SELF_FIRST, RecursiveIteratorIterator::CATCH_GET_CHILD);
+            foreach ($it as $file) {
+                if (++$seen > 40000 || microtime(true) > $deadline) {   // every entry counts, directories included
+                    $complete = false;
+                    break 2;
+                }
+                $rel = str_replace('\\', '/', substr((string) $file, strlen($abspath)));
+                if ($file->isDir()) {
+                    if (!$file->isReadable() && !$file->isLink()) {   // CATCH_GET_CHILD would skip it silently
+                        $complete = false;
+                        if (count($unreadable) < 5) {
+                            $unreadable[] = badgerscan_clip($rel, 160);
+                        }
+                    }
+                    continue;
+                }
+                $name = $file->getFilename();
+                if (!badgerscan_is_php_name($name) || !$file->isFile()) {
+                    continue;
+                }
+                if (isset($reported[$rel]) || (is_array($target) && isset($target[$rel]))) {
+                    continue;
+                }
+                // Every unknown file is checked (up to 500), not just the first 50 named, so a pile of decoys
+                // cannot use up the bound before the real backdoor is read.
+                $files[] = $rel;
+                if (in_array(badgerscan_scan_file((string) $file), array('strong', 'oversize'), true)) {
+                    $malicious[] = $rel;
+                }
+                if (count($files) >= 500) {
+                    $complete = false;
+                    break 2;
+                }
+            }
+        } catch (\Throwable $e) {   // unreadable dir / open_basedir: best-effort
+            $complete = false;
+        }
+    }
+    return array('files' => $files, 'malicious' => $malicious, 'unreadable' => $unreadable, 'complete' => $complete);
 }
 
 /**
@@ -476,19 +750,502 @@ function badgerscan_xmlrpc_consumer($active) {
 }
 
 /**
- * DETECTION PATTERNS, NOT BEHAVIOUR. These are the literal substrings this plugin SEARCHES FOR inside other
- * people's uploaded files to spot a PHP backdoor. BadgerScan never calls any of them: it has no eval, no
+ * DETECTION PATTERNS, NOT BEHAVIOUR. These are the function names this plugin SEARCHES FOR inside other
+ * people's files to spot a PHP backdoor. BadgerScan never calls any of them: it has no eval, no
  * base64_decode, no shell access, and an automated scan of this plugin will find these names only here, as
  * strings in this list. They are deliberately kept plain and readable rather than split or encoded, because
  * disguising them to avoid a scanner would itself be obfuscation.
  *
- * 'edoced_46esab' is base64_decode reversed, a real trick used by droppers to defeat naive greps, and
- * "${'_" catches ${'_POST'}-style variable-variable obfuscation.
+ * The first list is names that are never anything else. The second is names that are also ordinary words
+ * or common method names (a JavaScript regex's .exec(), console.assert(), "the file system (local)"), so
+ * those only count in a position where PHP would actually call the function.
  */
 function badgerscan_backdoor_signatures() {
-    return array('eval(', 'base64_decode(', 'edoced_46esab', 'gzinflate(', 'gzuncompress(',
-                     'str_rot13(', 'shell_exec(', 'passthru(', 'proc_open(', 'popen(', 'assert(',
-                     'create_function(', '${\'_');
+    return array('eval', 'base64_decode', 'gzinflate', 'gzuncompress', 'gzdecode', 'str_rot13', 'shell_exec',
+                 'passthru', 'proc_open', 'pcntl_exec', 'create_function', 'move_uploaded_file');
+}
+function badgerscan_backdoor_word_signatures() {
+    return array('system', 'exec', 'assert', 'popen');
+}
+
+/**
+ * The PHP source with its comments and its HTML (everything outside the PHP tags) removed, so
+ * `eval /* anything * /(` reads as `eval(`. A small lexer that follows PHP's own rules for where a comment
+ * can start: a file begins in HTML mode; strings, backtick commands, heredocs and nowdocs are kept verbatim,
+ * including code embedded in "{$...}" with its own nested quotes; a // or # comment ends at the line end or
+ * at ?>, which leaves PHP mode; #[ is an attribute on PHP 8 and a comment before it, as in the PHP running
+ * this. Built on strcspn/strpos, so it runs in time linear in the file size and cannot hit a PCRE limit (a
+ * regex version of this could be made quadratic by a single unclosed string).
+ */
+function badgerscan_strip_php_comments($code) {
+    $code = (string) $code;
+    $n = strlen($code);
+    $i = 0;
+    $out = '';
+    $short = (bool) ini_get('short_open_tag');
+    $close = -1;   // where the next closing tag is, found once and reused (searching per comment was quadratic)
+    while ($i < $n) {
+        // HTML mode: skip to the next open tag, recognised as this PHP recognises it: <?php followed by
+        // whitespace or the end, <?=, or a bare <? only when short_open_tag is on.
+        $p = strpos($code, '<?', $i);
+        if ($p === false) {
+            break;
+        }
+        if (strncasecmp(substr($code, $p, 5), '<?php', 5) === 0 && ($p + 5 >= $n || ctype_space($code[$p + 5]))) {
+            $i = $p + 5;
+        } elseif ($p + 2 < $n && $code[$p + 2] === '=') {
+            $i = $p + 3;
+        } elseif ($short) {
+            $i = $p + 2;
+        } else {
+            $i = $p + 2;
+            continue;   // still HTML
+        }
+        $out .= ' ';
+        // PHP mode.
+        while ($i < $n) {
+            $j = $i + strcspn($code, "'\"`/#?<", $i);
+            $out .= substr($code, $i, $j - $i);
+            if ($j >= $n) {
+                $i = $n;
+                break;
+            }
+            $c = $code[$j];
+            $next = ($j + 1 < $n) ? $code[$j + 1] : '';
+            if ($c === "'" || $c === '"' || $c === '`') {
+                $k = badgerscan_skip_string($code, $j, $n, 0);
+                $out .= substr($code, $j, $k - $j);
+                $i = $k;
+            } elseif ($c === '/' && $next === '*') {
+                $k = strpos($code, '*/', $j + 2);
+                $i = ($k === false) ? $n : $k + 2;
+                $out .= ' ';
+            } elseif (($c === '/' && $next === '/') || ($c === '#' && !($next === '[' && PHP_VERSION_ID >= 80000))) {
+                $e = $j + strcspn($code, "\r\n", $j);
+                if ($close !== false && $close < $j) {
+                    $close = strpos($code, '?>', $j);
+                }
+                $out .= ' ';
+                if ($close !== false && $close < $e) {
+                    $i = $close;   /* the closing tag ends PHP mode; the next pass handles it */
+                } else {
+                    $i = $e;
+                }
+            } elseif ($c === '?' && $next === '>') {
+                $i = $j + 2;
+                $out .= "\n";
+                break;   // back to HTML mode
+            } elseif ($c === '<' && substr($code, $j, 3) === '<<<' && ($k = badgerscan_skip_heredoc($code, $j, $n)) !== null) {
+                $out .= substr($code, $j, $k - $j);
+                $i = $k;
+            } else {
+                $out .= $c;
+                $i = $j + 1;
+            }
+        }
+    }
+    return $out;
+}
+
+/**
+ * The same as badgerscan_strip_php_comments(), from PHP's own tokenizer: exact by definition, so nothing a
+ * file does can make the scan read it differently from PHP. It costs up to ~250 bytes of memory per byte of
+ * source, so it is used only for files up to 64 KB (under 16 MB worst case), which covers real backdoors;
+ * larger files go through the lexer. Returns null when the tokenizer is not available.
+ */
+function badgerscan_strip_with_tokens($code) {
+    if (!function_exists('token_get_all') || strlen($code) > 64 * 1024) {
+        return null;
+    }
+    // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- an unterminated comment in a scanned file must not raise a warning here.
+    $tokens = @token_get_all($code);
+    $drop = array(T_COMMENT, T_DOC_COMMENT, T_INLINE_HTML, T_OPEN_TAG, T_CLOSE_TAG);
+    $out = '';
+    foreach ($tokens as $t) {
+        if (!is_array($t)) {
+            $out .= $t;
+        } elseif ($t[0] === T_OPEN_TAG_WITH_ECHO) {
+            $out .= ' echo ';
+        } elseif (in_array($t[0], $drop, true)) {
+            $out .= ' ';
+        } else {
+            $out .= $t[1];
+        }
+    }
+    return $out;
+}
+
+/**
+ * Index just past the string, backtick command or embedded expression that starts at $i (a quote
+ * character), or $n if it never closes. In "..." and `...`, code embedded as {$...} or ${...} is skipped
+ * as code, so its own quotes ("{$a["x"]}") cannot end the string early. Nesting is bounded.
+ */
+function badgerscan_skip_string($code, $i, $n, $depth) {
+    $q = $code[$i];
+    $stop = ($q === "'") ? "'\\" : $q . '\\{$';
+    $i++;
+    while ($i < $n) {
+        $i += strcspn($code, $stop, $i);
+        if ($i >= $n) {
+            return $n;
+        }
+        $c = $code[$i];
+        if ($c === '\\') {
+            $i += 2;
+        } elseif ($c === $q) {
+            return $i + 1;
+        } elseif ($c === '{' && $i + 1 < $n && $code[$i + 1] === '$' && $depth < 8) {
+            $i = badgerscan_skip_braces($code, $i + 1, $n, $depth + 1);
+        } elseif ($c === '$' && $i + 1 < $n && $code[$i + 1] === '{' && $depth < 8) {
+            $i = badgerscan_skip_braces($code, $i + 2, $n, $depth + 1);
+        } else {
+            $i++;
+        }
+    }
+    return $n;
+}
+
+/** Index just past the "}" that closes an embedded expression whose "{" is just before $i. */
+function badgerscan_skip_braces($code, $i, $n, $depth) {
+    $level = 1;
+    while ($i < $n) {
+        $i += strcspn($code, "{}'\"`", $i);
+        if ($i >= $n) {
+            return $n;
+        }
+        $c = $code[$i];
+        if ($c === '{') {
+            $level++;
+            $i++;
+        } elseif ($c === '}') {
+            $level--;
+            $i++;
+            if ($level === 0) {
+                return $i;
+            }
+        } else {
+            $i = badgerscan_skip_string($code, $i, $n, $depth);
+        }
+    }
+    return $n;
+}
+
+/**
+ * Index just past the heredoc or nowdoc that starts at $i ("<<<"), or null if this is not one. The closing
+ * marker is the label at the start of a line after optional spaces or tabs (PHP 7.3+), not followed by
+ * another identifier character.
+ */
+function badgerscan_skip_heredoc($code, $i, $n) {
+    if (!preg_match('~\G<<<[ \t]*+(["\']?)([A-Za-z_\x80-\xff][A-Za-z0-9_\x80-\xff]*+)\1(?:\r\n|\r|\n)~', $code, $m, 0, $i)) {
+        return null;
+    }
+    $label = $m[2];
+    $len = strlen($label);
+    $pos = $i + strlen($m[0]);
+    while (($k = strpos($code, $label, $pos)) !== false) {
+        $b = $k - 1;
+        while ($b >= $pos && ($code[$b] === ' ' || $code[$b] === "\t")) {
+            $b--;
+        }
+        $at_line_start = ($b < $pos) || $code[$b] === "\n" || $code[$b] === "\r";
+        $after = ($k + $len < $n) ? $code[$k + $len] : '';
+        if ($at_line_start && ($after === '' || !preg_match('~[A-Za-z0-9_\x80-\xff]~', $after))) {
+            return $k + $len;
+        }
+        $pos = $k + 1;
+    }
+    return $n;
+}
+
+/**
+ * How strongly does this PHP source look like a backdoor?
+ *   'strong'  request input fed straight to code or command execution ($_POST['f']($_POST['a']),
+ *             eval(base64_decode($_POST[...])), a backtick command built from $_GET), an eval of an
+ *             encoded blob, base64_decode written backwards, or ${'_POST'}-style variable variables.
+ *             No WordPress core file does any of this.
+ *   'weak'    a call to a signature function. Normal in core and some plugins, abnormal in uploads.
+ *   'error'   a pattern could not finish (PCRE backtrack or JIT limit). Treated as suspicious, never as
+ *             clean: an 84-byte string used to make an earlier pattern fail and the file read as clean.
+ *   'none'    nothing found.
+ *
+ * The patterns run on the source with its comments and HTML stripped (PHP's tokenizer up to 64 KB, the
+ * lexer above that), so a comment of any length between a name and its "(" does not hide the call, and a
+ * function named in a comment or in the page's HTML is not mistaken for a call. The strong patterns also
+ * run on the raw source, and for the lexer the weak ones do too, as a safety net. Every pattern is
+ * made of possessive, bounded pieces with plain whitespace gaps, so its cost stays linear in the file size
+ * with or without the PCRE JIT.
+ */
+function badgerscan_backdoor_verdict($code) {
+    $code = (string) $code;
+    if (stripos($code, 'edoced_46esab') !== false) {
+        return 'strong';
+    }
+    $stripped = badgerscan_strip_with_tokens($code);
+    $exact = $stripped !== null;
+    if (!$exact) {
+        $stripped = badgerscan_strip_php_comments($code);
+    }
+    $vars = '(?:GET|POST|REQUEST|COOKIE|SERVER|FILES)';
+    $input = '(?:\$_' . $vars . '|\$GLOBALS\s*+\[\s*+[\'"]_' . $vars . '[\'"]\s*+\])';
+    $index = '\[(?:[^\[\]]++|\[[^\[\]]*+\])*+\]';
+    $chain = '(?:[\w\\\\]{1,64}+\s*+\(\s*+){0,8}+';   // a few nested calls: base64_decode(gzinflate(...
+    $names = implode('|', badgerscan_backdoor_signatures());
+    $words = implode('|', badgerscan_backdoor_word_signatures());
+    $not_method = '(?<![\w$\\\\])(?<!->)(?<!::)\\\\?';
+    $strong = array(
+        // request input called as a function: $_POST['f']($_POST['a']), $GLOBALS['_GET']['f'](...)
+        '~' . $input . '(?:\s*+' . $index . ')++\s*+\(~i',
+        // execution whose argument is (a chain of calls on) request input: eval(base64_decode($_POST['x']))
+        '~' . $not_method . '(?:' . $names . '|' . $words . ')\s*+\(\s*+' . $chain . '@?\s*+' . $input . '~i',
+        // eval / assert of an encoded or compressed blob
+        '~' . $not_method . '(?:eval|assert)\s*+\(\s*+' . $chain . '\\\\?(?:base64_decode|gzinflate|gzuncompress|gzdecode|str_rot13|strrev|hex2bin)\b~i',
+        // a backtick shell command built from request input, within one line that is not a comment (core's
+        // docblocks write `$_FILES` in backticks, markdown style, and a string may hold a lone backtick)
+        '~^(?![ \t]*+(?:\*|//|#))[^\n`]*+`[^`$\n]*+(?:\$(?!_' . $vars . ')[^`$\n]*+)*+\$_' . $vars . '~m',
+        // ${'_POST'}-style variable variables
+        '~\$\{\s*+[\'"]_~',
+    );
+    $weak = array(
+        '~' . $not_method . '(?:' . $names . ')\s*+\(~i',
+        // the word-like names only where PHP would call them, not as a JS method or in prose
+        '~(?:^[ \t]*+|(?:[;{}()=,@!?&|+\-*/%<\[]|[.:]\s|\b(?:echo|print|return|and|or|xor|else)\b)\s*+)\\\\?(?:' . $words . ')\s*+\(~im',
+    );
+    foreach (array('strong' => $strong, 'weak' => $weak) as $level => $patterns) {
+        foreach ($patterns as $re) {
+            // The weak patterns read the raw source too when the stripping was not exact (large files), as a
+            // safety net against the lexer reading a crafted file differently from PHP.
+            foreach (($level === 'strong' || !$exact) ? array($stripped, $code) : array($stripped) as $text) {
+                $hit = preg_match($re, $text);
+                if ($hit === false) {
+                    return 'error';
+                }
+                if ($hit) {
+                    return $level;
+                }
+            }
+        }
+    }
+    return 'none';
+}
+
+/** Does this PHP source look like a backdoor at all (strong, weak, or a pattern that could not finish)? */
+function badgerscan_looks_like_backdoor($code) {
+    return badgerscan_backdoor_verdict($code) !== 'none';
+}
+
+/**
+ * Server config that makes files executable.
+ *
+ * .htaccess ($kind 'htaccess'): a PHP handler mapping, a CGI/FastCGI handler unless ExecCGI is switched off
+ * in the same file (AddHandler cgi-script .php plus Options -ExecCGI is the standard recipe for BLOCKING
+ * scripts in uploads), ExecCGI switched on, or a php_value auto_prepend/append_file. A .phps source handler
+ * and php_flag engine off do not count. Backslash-continued lines are joined first, as Apache does.
+ *
+ * .user.ini / php.ini ($kind 'ini'): judged by PHP's own INI parser, so line endings, quoting and the
+ * none/off/null spellings mean exactly what they mean to PHP: any non-empty auto_prepend_file or
+ * auto_append_file counts. A file PHP cannot parse is treated as suspicious rather than clean.
+ */
+function badgerscan_looks_like_exec_config($text, $kind = 'htaccess') {
+    $text = (string) $text;
+    if ($kind === 'ini') {
+        // Both parser modes, because each alone can be fooled from inside WordPress: the normal mode expands
+        // constants, and WordPress defines many that are empty or false (auto_prepend_file = WP_DEBUG reads
+        // as "" here, while PHP's own .user.ini parse has no WordPress constants and prepends a file named
+        // WP_DEBUG); the raw mode drops the quotes that make "none" a real file name. Flag the value if
+        // either mode says it names a file.
+        $harmless = array('', 'none', 'off', 'false', 'no', 'null');
+        $found = false;
+        foreach (array(INI_SCANNER_RAW, INI_SCANNER_NORMAL) as $mode) {
+            // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- a malformed file must be judged, not warned about.
+            $ini = @parse_ini_string($text, true, $mode);
+            if (!is_array($ini)) {
+                return true;
+            }
+            array_walk_recursive($ini, function ($value, $key) use (&$found, $mode, $harmless) {
+                if (!in_array(strtolower((string) $key), array('auto_prepend_file', 'auto_append_file'), true)) {
+                    return;
+                }
+                $v = trim((string) $value);
+                if ($mode === INI_SCANNER_RAW ? !in_array(strtolower($v), $harmless, true) : $v !== '') {
+                    $found = true;
+                }
+            });
+        }
+        return $found;
+    }
+    $text = str_replace("\r\n", "\n", $text);
+    $text = preg_replace('~\\\n~', ' ', $text);
+    if (!is_string($text)) {
+        return true;   // could not be checked: fail closed
+    }
+    $ws = '[ \t\x0b\x0c]';   // what Apache counts as whitespace in a config line
+    $always = array(
+        '~^' . $ws . '*+(?:AddType|AddHandler|SetHandler|ForceType|Action)' . $ws . '[^\n]*(?:x-httpd[\w-]*php(?!-source)|lsphp|php\d*-(?:script|cgi|fcgi)|proxy:(?:unix|fcgi))~im',
+        '~^' . $ws . '*+Options' . $ws . '[^\n]*(?:(?<![-\w])\+?ExecCGI|(?<![-\w])All\b)~im',
+        '~^' . $ws . '*+php_(?:admin_)?value' . $ws . '++auto_(?:prepend|append)_file' . $ws . '++(?![\'"]?none[\'"]?' . $ws . '*+$)\S~im',
+    );
+    foreach ($always as $re) {
+        if (preg_match($re, $text) !== 0) {
+            return true;   // a match, or a pattern that could not finish
+        }
+    }
+    $cgi = preg_match('~^' . $ws . '*+(?:AddHandler|SetHandler)' . $ws . '[^\n]*(?:fcgid-script|cgi-script)~im', $text);
+    if ($cgi === 0) {
+        return false;
+    }
+    if ($cgi === false) {
+        return true;
+    }
+    // A CGI handler is the standard no-exec recipe only when Options -ExecCGI applies to the whole folder:
+    // at the top level, not inside an <IfModule>, <Files> or other block that may never apply.
+    $depth = 0;
+    foreach (explode("\n", $text) as $line) {
+        $line = trim($line, " \t\x0b\x0c");
+        if (strpos($line, '</') === 0) {
+            $depth = max(0, $depth - 1);
+        } elseif (strpos($line, '<') === 0) {
+            $depth++;
+        } elseif ($depth === 0 && preg_match('~^Options' . $ws . '[^\n]*(?<![\w])-ExecCGI~i', $line)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/**
+ * Is this a file name PHP could run? The executable extensions, plus a PHP extension in the MIDDLE of the
+ * name (shell.php.jpg), which Apache's AddHandler still executes on many hosts.
+ */
+function badgerscan_is_php_name($name) {
+    $name = strtolower((string) $name);
+    return (bool) preg_match('~\.(?:php\d?|pht|phtm|phtml|phar|phps|inc)$~', $name)
+        || (bool) preg_match('~\.(?:php\d?|pht|phtm|phtml|phar)\.~', $name);
+}
+
+/**
+ * Read one file and classify it: 'strong' / 'weak' / 'error' (see badgerscan_backdoor_verdict), 'oversize'
+ * (a PHP file over 4 MB, which no legitimate upload-folder or core-folder script needs, and which is too
+ * big to check), 'unreadable', or 'clean'. Reads the WHOLE file: an earlier version read only the first
+ * 16 KB, so padding pushed the payload past the check. Only regular files are opened; a FIFO named x.php
+ * would otherwise block the scan forever.
+ */
+function badgerscan_scan_file($path) {
+    if (!is_file($path)) {
+        return 'unreadable';
+    }
+    // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- a vanished or unreadable file is skipped, not fatal.
+    $size = @filesize($path);
+    if ($size === false) {
+        return 'unreadable';
+    }
+    if ($size > 4 * 1024 * 1024) {
+        return 'oversize';
+    }
+    // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents, WordPress.PHP.NoSilencedErrors.Discouraged -- a bounded (4 MB) read of a local file to look for backdoor code; WP_Filesystem has no length limit, and an unreadable file must be skipped, not fatal.
+    $code = @file_get_contents($path, false, null, 0, 4 * 1024 * 1024);
+    if (!is_string($code)) {
+        return 'unreadable';
+    }
+    $verdict = badgerscan_backdoor_verdict($code);
+    return $verdict === 'none' ? 'clean' : $verdict;
+}
+
+/**
+ * Walk the uploads folder for anything that can execute. Pure filesystem logic (no WordPress calls) so it is
+ * unit-testable.
+ *
+ *   suspicious  PHP files with backdoor code (or over 4 MB, or that could not be checked), and .htaccess /
+ *               .user.ini / php.ini files that make files executable or prepend a script.
+ *   other       PHP files with no known backdoor pattern. Not proof of anything, but uploads should only
+ *               hold media, and an obfuscated backdoor can evade any pattern list.
+ *   unreadable  folders the scan could not list. A folder the web server can enter but not list is a way
+ *               to hide a backdoor that is still reachable by its exact path.
+ *   complete    false when the walk stopped at its bound (entry count or time) or met an unreadable folder.
+ *
+ * index.php is read like any other file. Only a tiny one with no backdoor code counts as the harmless
+ * "Silence is golden" stub that plugins drop to block directory listing; a webshell named index.php used
+ * to be skipped unread.
+ *
+ * @param string $upath     the uploads base directory.
+ * @param float  $deadline  microtime(true) value after which the walk stops.
+ * @return array{suspicious: string[], other: int, other_names: string[], unreadable: string[], complete: bool}
+ */
+function badgerscan_scan_uploads($upath, $deadline) {
+    $suspicious = array();
+    $other = 0;
+    $other_names = array();
+    $unreadable = array();
+    $complete = true;
+    $base = rtrim($upath, '/\\');
+    $rel_of = function ($path) use ($base) {
+        return badgerscan_clip(ltrim(str_replace('\\', '/', substr((string) $path, strlen($base))), '/'), 160);
+    };
+    try {
+        $it = new RecursiveIteratorIterator(
+            new RecursiveDirectoryIterator($base, FilesystemIterator::SKIP_DOTS),
+            RecursiveIteratorIterator::SELF_FIRST, RecursiveIteratorIterator::CATCH_GET_CHILD);
+        $seen = 0;
+        foreach ($it as $file) {
+            // Count directories as well as files, so a tree of empty folders cannot keep the walk going.
+            if (++$seen > 60000 || microtime(true) > $deadline) {
+                $complete = false;
+                break;
+            }
+            if ($file->isDir()) {
+                // CATCH_GET_CHILD would skip a folder it cannot list without a word. Say so instead.
+                if (!$file->isReadable() && !$file->isLink()) {
+                    $complete = false;
+                    if (count($unreadable) < 5) {
+                        $unreadable[] = $rel_of($file);
+                    }
+                }
+                continue;
+            }
+            $name = $file->getFilename();
+            $lname = strtolower($name);
+            $is_config = in_array($lname, array('.htaccess', '.user.ini', 'php.ini'), true);
+            if (!$is_config && !badgerscan_is_php_name($name)) {
+                continue;
+            }
+            if (!$file->isFile()) {   // a FIFO, a socket, a device
+                continue;
+            }
+            $rel = $rel_of($file);
+            if ($is_config) {
+                // Apache and PHP read the whole file, so this does too (up to 1 MB; a bigger config file in
+                // uploads is itself suspicious).
+                if ($file->getSize() > 1024 * 1024) {
+                    $suspicious[] = $rel;
+                    continue;
+                }
+                // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents, WordPress.PHP.NoSilencedErrors.Discouraged -- a bounded (1 MB) read of a server config file; unreadable must be skipped, not fatal.
+                $text = @file_get_contents((string) $file, false, null, 0, 1024 * 1024);
+                if (is_string($text) && badgerscan_looks_like_exec_config($text, $lname === '.htaccess' ? 'htaccess' : 'ini')) {
+                    $suspicious[] = $rel;
+                }
+                continue;
+            }
+            $verdict = badgerscan_scan_file((string) $file);
+            if (in_array($verdict, array('strong', 'weak', 'error', 'oversize'), true)) {
+                $suspicious[] = $rel;
+            } elseif ($lname === 'index.php' && $verdict === 'clean' && $file->getSize() <= 1024) {
+                continue;   // a "Silence is golden" stub
+            } else {
+                $other++;
+                if (count($other_names) < 5) {
+                    $other_names[] = $rel;
+                }
+            }
+            if (count($suspicious) >= 20) {
+                $complete = false;
+                break;
+            }
+        }
+    } catch (\Throwable $e) {   // unreadable root / open_basedir: best-effort
+        $complete = false;
+    }
+    return array('suspicious' => $suspicious, 'other' => $other, 'other_names' => $other_names,
+                 'unreadable' => $unreadable, 'complete' => $complete);
 }
 
 /**
@@ -506,7 +1263,12 @@ function badgerscan_collect_findings() {
     require_once ABSPATH . 'wp-admin/includes/update.php';
 
     $f = array();
+    // Clipped to the service's own limits here, so no single field (a long file path, an odd header) can
+    // push a scan over them.
     $add = function ($category, $title, $severity, $status, $evidence = '', $remediation = '') use (&$f) {
+        $title = badgerscan_clip($title, 200);
+        $evidence = badgerscan_clip($evidence, 1000);
+        $remediation = badgerscan_clip($remediation, 1000);
         $f[] = compact('category', 'title', 'severity', 'status', 'evidence', 'remediation');
     };
 
@@ -632,7 +1394,9 @@ function badgerscan_collect_findings() {
     }
 
     // ---- Users & Access ----
-    if (username_exists('admin')) {
+    $admin_id = username_exists('admin');
+    // A subscriber who happens to be called "admin" is not the credential-stuffing prize this warns about.
+    if ($admin_id && user_can((int) $admin_id, 'edit_posts')) {
         $add('Users & Access', 'A user named "admin" exists', 'medium', 'warn',
             'The "admin" username is the first thing credential-stuffing attacks try.',
             'Create a new administrator with a unique name, then delete "admin".');
@@ -698,12 +1462,12 @@ function badgerscan_collect_findings() {
     // implies the box is already owned). On a real PUBLIC host a cert failure is the exact signal of an active
     // MITM, so we must NOT silence it: we let the error stand and skip the check. Read-only: only GETs.
     $rest_url = rest_url('wp/v2/users');
-    $rest = wp_remote_get($rest_url, array('timeout' => 6));
+    $rest = wp_remote_get($rest_url, array('timeout' => 6, 'limit_response_size' => 256 * 1024));
     if (is_wp_error($rest) && badgerscan_is_local_host(wp_parse_url(home_url(), PHP_URL_HOST))) {
         // sslverify off ONLY for loopback / RFC1918 / reserved-TLD hosts, which is what the guard on this
         // line establishes; self-signed certs are normal there. NEVER on a public host, where a cert failure
         // is the signature of an on-path attacker and must not be silenced.
-        $rest = wp_remote_get($rest_url, array('timeout' => 6, 'sslverify' => false));
+        $rest = wp_remote_get($rest_url, array('timeout' => 6, 'sslverify' => false, 'limit_response_size' => 256 * 1024));
     }
     if (!is_wp_error($rest)) {
         $code  = wp_remote_retrieve_response_code($rest);
@@ -855,16 +1619,24 @@ function badgerscan_collect_findings() {
 
     // ---- Integrity: core files vs the official WordPress.org checksums ----
     // The single highest-signal compromise check: if a core file's hash doesn't match the official
-    // release, something (or someone) changed it. Best-effort + bounded; skips silently if the checksum
-    // API is unreachable so it never blocks a scan.
-    $checksums = function_exists('get_core_checksums') ? get_core_checksums($core_version, get_locale()) : false;
-    if (is_array($checksums) && $checksums) {
+    // release, something (or someone) changed it. The hashes come from WordPress.org over verified https
+    // only, and when they can't be fetched the scan says so rather than staying silent: a missing check
+    // must never read as a clean one.
+    // The checksums of the PACKAGE that was installed, as core's own Core_Upgrader::check_files() does:
+    // version.php records it in $wp_local_package. The site's display language says nothing about which
+    // package is on disk, and the wrong package's hashes differ for version.php and friends.
+    global $wp_local_package;
+    $package_locale = (isset($wp_local_package) && is_string($wp_local_package) && $wp_local_package !== '') ? $wp_local_package : 'en_US';
+    $checksums = badgerscan_core_checksums($core_version, $package_locale);
+    $integrity_known = false;
+    if ($checksums) {
         // Also pull the pending-update target's official hashes (when a core update is available), so a scan
         // that lands MID-UPDATE can distinguish a benignly-shifted file (already the release being installed)
         // from a tampered one. See badgerscan_reconcile_core(): the match must be against a real WP.org
         // release, never a local flag an attacker could set. Only fetched when an update is actually pending.
-        $target = ($latest && function_exists('get_core_checksums')) ? get_core_checksums($latest, get_locale()) : null;
-        $r = badgerscan_reconcile_core($checksums, is_array($target) ? $target : null, ABSPATH);
+        $target = $latest ? badgerscan_core_checksums($latest, $package_locale) : null;
+        $r = badgerscan_reconcile_core($checksums, $target, ABSPATH);
+        $extra = badgerscan_unknown_core_files(ABSPATH, $checksums, $target);
         if ($r['modified']) {
             $sample = implode(', ', array_slice($r['modified'], 0, 5));
             $add('Integrity', count($r['modified']) . ' core file(s) do not match the official release', 'critical', 'fail',
@@ -876,78 +1648,85 @@ function badgerscan_collect_findings() {
             // compromise. Say so plainly instead of alarming, and invite a re-scan once it settles.
             $add('Integrity', 'WordPress core update in progress', 'info', 'pass',
                 $r['shifted'] . " core file(s) already match the release being installed ($latest). Re-scan once the update finishes to confirm a clean install.");
-        } elseif ($r['checked'] > 0) {
+        } elseif ($r['checked'] > 0 && $r['complete']) {
             $add('Integrity', 'Core files match the official release', 'info', 'pass', $r['checked'] . ' core files verified.');
+        } elseif ($r['checked'] > 0) {
+            $add('Integrity', 'Core files only partly verified', 'low', 'warn',
+                $r['checked'] . ' core files matched, but the check stopped before covering every file.',
+                'Run the scan again. If this keeps happening, reinstall WordPress from Dashboard then Updates then Re-install.');
         }
+        $integrity_known = $r['checked'] > 0 || $r['modified'];
+        if ($extra['malicious']) {
+            $add('Integrity', count($extra['malicious']) . ' unknown file(s) with backdoor code in wp-admin or wp-includes', 'critical', 'fail',
+                'These files are not part of WordPress and contain code patterns common to backdoors. Found: '
+                    . implode(', ', array_slice($extra['malicious'], 0, 5)) . '.',
+                'Reinstall WordPress from Dashboard then Updates then Re-install, delete these files, then rotate your passwords and salts.');
+        } elseif ($extra['files']) {
+            $add('Integrity', count($extra['files']) . ' unknown PHP file(s) in wp-admin or wp-includes', 'medium', 'warn',
+                'These files are not part of WordPress ' . $core_version . '. Leftovers from an old manual update are '
+                    . 'harmless, but nothing else belongs there. Found: ' . implode(', ', array_slice($extra['files'], 0, 5))
+                    . (count($extra['files']) > 5 ? ', and more.' : '.'),
+                'If you did not put them there, delete them and reinstall WordPress from Dashboard then Updates then Re-install.');
+        }
+        if (!$extra['complete'] && !$extra['unreadable'] && !$extra['malicious']) {
+            $add('Integrity', 'wp-admin and wp-includes only partly checked for unknown files', 'low', 'warn',
+                'The check for files that are not part of WordPress stopped before covering both folders (too many '
+                    . 'files, or it ran out of time).',
+                'Run the scan again. If this keeps happening, reinstall WordPress from Dashboard then Updates then Re-install.');
+        }
+        if ($extra['unreadable']) {
+            $add('Integrity', count($extra['unreadable']) . ' folder(s) in wp-admin or wp-includes could not be read', 'medium', 'warn',
+                'The scan could not list these folders, so it could not check what is inside them. A folder the web server '
+                    . 'can enter but not list is a known way to hide a backdoor. Found: ' . implode(', ', $extra['unreadable']) . '.',
+                'Check the folder permissions (folders are normally 755). If you did not set them this way, reinstall WordPress from Dashboard then Updates then Re-install.');
+        }
+    }
+    if (!$integrity_known) {
+        // A release always has published checksums, so failing to get them (or to hash anything) for one is
+        // worth more attention than for a beta or nightly build, which may simply have none yet.
+        $prerelease = strpos((string) $core_version, '-') !== false;
+        $add('Integrity', 'Core files could not be verified', $prerelease ? 'low' : 'medium', 'warn',
+            'This scan could not compare your core files with the official WordPress ' . $core_version . ' release: '
+                . 'WordPress.org\'s checksums could not be fetched over a verified HTTPS connection'
+                . ($prerelease ? ' (none may be published yet for this pre-release)' : '') . ', or no core file could be read.',
+            'Run the scan again later. If this keeps happening, check that your server can reach api.wordpress.org over HTTPS.');
     }
 
     // ---- Integrity: executable code where only media belongs ----
-    // PHP under wp-content/uploads CAN be a post-breach backdoor, but lots of legit plugins drop benign
-    // PHP there too (empty "Silence is golden" index.php stubs to block directory listing, icon-font
-    // helpers, etc.). So we skip those stubs and read each remaining file for backdoor code patterns,
-    // and only scream CRITICAL when a file actually looks malicious. Bounded + best-effort.
+    // PHP under uploads CAN be a post-breach backdoor, but some legit plugins drop PHP there too (empty
+    // "Silence is golden" index.php stubs to block directory listing, cache or icon helpers). So every PHP
+    // file is read for backdoor code, and only those that match are CRITICAL. A .htaccess or .user.ini that
+    // makes files executable is flagged with them. See badgerscan_scan_uploads().
     // Ask WordPress where uploads live rather than assuming wp-content/uploads: the old WP_CONTENT_DIR
     // fallback broke on a custom UPLOADS path or a multisite install, where it would have scanned a
     // directory that does not exist (or worse, the wrong one). If WordPress cannot tell us, we scan nothing.
     $uploads = wp_get_upload_dir();
     $upath = !empty($uploads['basedir']) ? $uploads['basedir'] : '';
-    // High-signal markers a real backdoor almost always uses; benign plugin PHP rarely does.
-    $markers = badgerscan_backdoor_signatures();
-    $php_suspicious = array();   // files with backdoor signatures
-    $php_other = 0;              // other PHP (no signatures: likely legit plugin assets)
     if ($upath && is_dir($upath)) {
-        try {
-            $it = new RecursiveIteratorIterator(
-                new RecursiveDirectoryIterator($upath, FilesystemIterator::SKIP_DOTS),
-                RecursiveIteratorIterator::LEAVES_ONLY, RecursiveIteratorIterator::CATCH_GET_CHILD);
-            $seen = 0;
-            foreach ($it as $file) {
-                if (++$seen > 30000) {   // bound the walk on large media libraries
-                    break;
-                }
-                $ext = strtolower(pathinfo((string) $file, PATHINFO_EXTENSION));
-                if (!in_array($ext, array('php', 'phtml', 'php5', 'php7', 'phar'), true)) {
-                    continue;
-                }
-                // "Silence is golden" index.php stubs are dropped by countless legit plugins to block
-                // directory listing — a hardening measure, not a backdoor. Skip them.
-                if (strtolower(basename((string) $file)) === 'index.php') {
-                    continue;
-                }
-                $rel = ltrim(str_replace($upath, '', (string) $file), '/\\');
-                // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents, WordPress.PHP.NoSilencedErrors.Discouraged -- deliberately a BOUNDED 16KB partial read so a huge file cannot exhaust memory; WP_Filesystem::get_contents() has no offset/length and would read the whole file.
-                $head = @file_get_contents((string) $file, false, null, 0, 16384);
-                $hit = false;
-                if (is_string($head)) {
-                    foreach ($markers as $m) {
-                        if (strpos($head, $m) !== false) {
-                            $hit = true;
-                            break;
-                        }
-                    }
-                }
-                if ($hit) {
-                    $php_suspicious[] = $rel;
-                } else {
-                    $php_other++;
-                }
-                if (count($php_suspicious) >= 20) {
-                    break;
-                }
-            }
-        } catch (\Throwable $e) {   // unreadable dir / open_basedir: best-effort
+        $u = badgerscan_scan_uploads($upath, microtime(true) + 25);
+        if ($u['suspicious']) {
+            $add('Integrity', count($u['suspicious']) . ' suspicious file(s) in your uploads folder', 'critical', 'fail',
+                'These contain code patterns common to backdoors (eval, base64_decode, shell access), could not be fully '
+                    . 'checked, or are server settings that make uploaded files run as code. Found: ' . implode(', ', array_slice($u['suspicious'], 0, 5)) . '.',
+                'Review each one now. If you did not put it there, remove it and rotate your passwords and salts.');
         }
-    }
-    if ($php_suspicious) {
-        $add('Integrity', count($php_suspicious) . ' suspicious PHP file(s) in your uploads folder', 'critical', 'fail',
-            'These contain code patterns common to backdoors (eval, base64_decode, shell access). Found: '
-                . implode(', ', array_slice($php_suspicious, 0, 5)) . '.',
-            'Review each one now. If you did not put it there, remove it and rotate your passwords and salts.');
-    } elseif ($php_other > 0) {
-        $add('Integrity', "$php_other PHP file(s) in your uploads folder", 'low', 'warn',
-            'No backdoor signatures were found, and these are often dropped by legit plugins (backups, '
-                . 'icon fonts). Still, uploads should normally hold only media.',
-            'Confirm each belongs to a plugin you trust, and block PHP execution under uploads as defence in depth.');
+        // Reported alongside the suspicious files, never instead of them.
+        if ($u['other'] > 0) {
+            $add('Integrity', $u['other'] . ' PHP file(s) in your uploads folder', 'low', 'warn',
+                'None matched a known backdoor pattern, but uploads should hold only media, and a disguised backdoor can '
+                    . 'avoid any pattern list. Found: ' . implode(', ', $u['other_names']) . ($u['other'] > count($u['other_names']) ? ', and more.' : '.'),
+                'Confirm each belongs to a plugin you trust, and block PHP execution under uploads as defence in depth.');
+        }
+        if ($u['unreadable']) {
+            $add('Integrity', count($u['unreadable']) . ' folder(s) in your uploads folder could not be read', 'medium', 'warn',
+                'The scan could not list these folders, so it could not check what is inside them. A folder the web server '
+                    . 'can enter but not list is a known way to hide a backdoor. Found: ' . implode(', ', $u['unreadable']) . '.',
+                'Check the folder permissions (folders are normally 755), and look inside them from your hosting file manager.');
+        }
+        if (!$u['complete'] && !$u['suspicious'] && !$u['unreadable']) {
+            $add('Integrity', 'Uploads folder only partly checked', 'info', 'warn',
+                'The uploads folder is very large, so the check for executable files stopped before covering all of it.');
+        }
     }
 
     // ---- Server (the platform underneath WordPress) ----
@@ -996,12 +1775,12 @@ function badgerscan_collect_findings() {
         if ($slug === '.' || $slug === '') {
             $slug = basename($file, '.php');
         }
-        $inventory[] = array('kind' => 'plugin', 'slug' => $slug,
-                             'version' => isset($pdata['Version']) ? (string) $pdata['Version'] : '');
+        $inventory[] = array('kind' => 'plugin', 'slug' => badgerscan_clip($slug, 128),
+                             'version' => badgerscan_clip(isset($pdata['Version']) ? (string) $pdata['Version'] : '', 32));
     }
     foreach ($themes as $stylesheet => $theme) {
-        $inventory[] = array('kind' => 'theme', 'slug' => (string) $stylesheet,
-                             'version' => (string) $theme->get('Version'));
+        $inventory[] = array('kind' => 'theme', 'slug' => badgerscan_clip((string) $stylesheet, 128),
+                             'version' => badgerscan_clip((string) $theme->get('Version'), 32));
     }
     $inventory = array_slice($inventory, 0, 400);
 
@@ -1011,9 +1790,9 @@ function badgerscan_collect_findings() {
 // --------------------------------------------------------------------------- admin page render
 
 function badgerscan_render_page() {
-    // add_menu_page() already gates this on manage_options; belt and braces so the callback is safe even if
-    // something else ever calls it directly.
-    if (!current_user_can('manage_options')) {
+    // add_menu_page() already gates this on the same capability; belt and braces so the callback is safe even
+    // if something else ever calls it directly.
+    if (!current_user_can(badgerscan_cap())) {
         return;
     }
     $uid       = get_current_user_id();
@@ -1044,10 +1823,15 @@ function badgerscan_render_page() {
             <div class="notice notice-success"><p>This site has been disconnected. Scans will no longer save to your dashboard.</p></div>
         <?php endif; ?>
 
+        <?php if (function_exists('is_multisite') && is_multisite() && get_option('badgerscan_consent') && !get_option('badgerscan_consent_network') && get_option('badgerscan_auto_daily', 1)) : ?>
+            <div class="notice notice-warning"><p>Automatic scans for this site are paused. Since version 0.5.29 only a network administrator can turn them on, because the scan covers the whole network. Run a scan below to turn them back on.</p></div>
+        <?php endif; ?>
+
         <!-- Data + service disclosure (required: this plugin uses an external service) -->
         <div style="margin:14px 0;padding:12px 16px;border:1px solid #ccd0d4;border-left:4px solid #d97a3d;background:#fff;max-width:640px;border-radius:4px;">
-            <strong>What gets sent.</strong> When you run a scan, read-only findings (your plugin, theme,
-            and core versions, counts, and configuration flags) are sent to the BadgerScan service at
+            <strong>What gets sent.</strong> When you run a scan, read-only findings (your site address,
+            your plugin, theme, and core versions, counts, configuration flags, and the names of any
+            out-of-place files it flags) are sent to the BadgerScan service at
             <code>badgerscan.cyberbadger.ca</code> to calculate your grade. It never sends your post
             content, usernames, or passwords. Unless you switch it off below, this also happens once a day
             without a click. If you connect an account, the plugin also asks the service
@@ -1094,7 +1878,8 @@ function badgerscan_render_page() {
                 $key_failed = !empty($result['key_sent']) && empty($result['attributed']) && !$at_cap;
                 $saved_email = isset($result['account_email']) ? $result['account_email'] : '';
                 $site_limit = isset($result['site_limit']) ? intval($result['site_limit']) : 0;
-                badgerscan_render_connect($account, $key_failed, $saved_email, $at_cap, $site_limit);
+                $why = !empty($result['key_other_site']) ? 'other_site' : (!empty($result['legacy_new_site']) ? 'legacy_new' : '');
+                badgerscan_render_connect($account, $key_failed, $saved_email, $at_cap, $site_limit, $why);
             }
         } else {
             badgerscan_render_connect($account);
@@ -1269,7 +2054,7 @@ function badgerscan_render_tier($r, $account) {
  *  otherwise the connect-key field that saves this report to the account and unlocks Pro. `$key_failed` is
  *  true when a key IS saved but the backend didn't recognize it on the last scan — show the re-enter form,
  *  not a false "connected". */
-function badgerscan_render_connect($account, $key_failed = false, $saved_email = '', $at_cap = false, $site_limit = 0) {
+function badgerscan_render_connect($account, $key_failed = false, $saved_email = '', $at_cap = false, $site_limit = 0, $why = '') {
     $key = get_option('badgerscan_connect_key', '');
     echo '<div class="bs-card">';
     if ($at_cap) {
@@ -1284,11 +2069,11 @@ function badgerscan_render_connect($account, $key_failed = false, $saved_email =
     } elseif ($key && !$key_failed) {
         echo '<strong style="color:#15803d;">This site is connected.</strong> Your scans save to your '
            . '<a href="' . esc_url($account) . '" target="_blank" rel="noopener noreferrer">dashboard</a>.';
-        // Name the account it saved to. If this isn't the account whose dashboard you're viewing, the key
-        // belongs to a DIFFERENT account — re-copy the key from the dashboard you actually use.
+        // Name the account it saved to (the service masks it, e.g. n***@example.com). If this isn't the
+        // account whose dashboard you're viewing, the key belongs to a DIFFERENT account.
         if ($saved_email !== '') {
             echo '<p style="margin:6px 0 0;font-size:12px;color:#50596b;">Saving to <strong>' . esc_html($saved_email)
-               . '</strong>. If that isn&rsquo;t the account you log into, copy the key from that account instead.</p>';
+               . '</strong>. If that isn&rsquo;t the account you log into, get this site&rsquo;s key from that account instead.</p>';
         }
         echo '<form method="post" action="' . esc_url(admin_url('admin-post.php')) . '" style="margin-top:8px;">';
         wp_nonce_field('badgerscan_scan');
@@ -1297,7 +2082,20 @@ function badgerscan_render_connect($account, $key_failed = false, $saved_email =
         echo '<button type="submit" class="bs-btn" style="background:#7a8597;font-size:12px;padding:6px 14px;">Apply</button>';
         echo '</form>';
     } else {
-        if ($key_failed) {
+        if ($key_failed && $why === 'other_site') {
+            echo '<strong style="color:#b91c1c;">That connect key is for a different site.</strong>';
+            echo '<p style="color:#50596b;font-size:13px;margin:6px 0 12px;max-width:560px;">This scan ran but did '
+               . '<strong>not</strong> save to your dashboard. Each site has its own key: find this site in your '
+               . 'dashboard (or add it), press New key, and paste that key below. '
+               . '<a href="' . esc_url($account) . '" target="_blank" rel="noopener noreferrer">Open your account &rarr;</a></p>';
+        } elseif ($key_failed && $why === 'legacy_new') {
+            echo '<strong style="color:#b45309;">Add this site in your dashboard to get its key.</strong>';
+            echo '<p style="color:#50596b;font-size:13px;margin:6px 0 12px;max-width:560px;">This scan ran but did '
+               . '<strong>not</strong> save. The key you used is your old account-wide key, which keeps working for '
+               . 'sites already connected with it but cannot add a new one. Add this site in your dashboard, then '
+               . 'paste the key it shows you below. '
+               . '<a href="' . esc_url($account) . '" target="_blank" rel="noopener noreferrer">Open your account &rarr;</a></p>';
+        } elseif ($key_failed) {
             echo '<strong style="color:#b91c1c;">That connect key wasn&rsquo;t recognized.</strong>';
             echo '<p style="color:#50596b;font-size:13px;margin:6px 0 12px;max-width:560px;">This scan ran but did '
                . '<strong>not</strong> save to your dashboard. Open your account, copy the key again (use the Copy '
@@ -1307,14 +2105,15 @@ function badgerscan_render_connect($account, $key_failed = false, $saved_email =
             echo '<strong>See your full inside + outside grade</strong>';
             echo '<p style="color:#50596b;font-size:13px;margin:6px 0 8px;max-width:560px;">Connect your BadgerScan account to '
                . 'save this report and unlock your <strong>combined inside + outside grade</strong>, the specific CVEs for your '
-               . 'versions, email alerts, and your full history. '
+               . 'versions, email alerts, and your full history. Add this site in your dashboard to get its connect '
+               . 'key, then paste it here. '
                . '<a href="' . esc_url($account) . '" target="_blank" rel="noopener noreferrer">Connect your account &rarr;</a></p>';
             echo '<p style="color:#8a93a3;font-size:12px;margin:0 0 12px;max-width:560px;"><em>C$10/mo per site.</em></p>';
         }
         echo '<form method="post" action="' . esc_url(admin_url('admin-post.php')) . '">';
         wp_nonce_field('badgerscan_scan');
         echo '<input type="hidden" name="action" value="badgerscan_scan">';
-        echo '<p style="margin:0 0 10px;max-width:420px;"><input type="text" name="connect_key" placeholder="bsk_&hellip;" class="regular-text" style="width:100%;" required></p>';
+        echo '<p style="margin:0 0 10px;max-width:420px;"><input type="text" name="connect_key" placeholder="bss_&hellip;" class="regular-text" style="width:100%;" required></p>';
         echo '<p style="margin:0;"><button type="submit" class="bs-btn">Connect &amp; save</button></p>';
         // Connecting runs a scan; submitting IS the consent (recorded server-side so the daily scan is covered).
         echo '<p style="margin:9px 0 0;font-size:12px;color:#8a93a3;max-width:520px;">By connecting you agree to '

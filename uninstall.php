@@ -15,6 +15,8 @@ function badgerscan_uninstall_site() {
     delete_option('badgerscan_consent');
     delete_option('badgerscan_auto_daily');
     delete_option('badgerscan_db_ver');
+    delete_option('badgerscan_consent_network');
+    delete_option('badgerscan_last_queued_scan');
     delete_transient('badgerscan_cron_result');
     // register_deactivation_hook only fires in the deactivating site's context, so on a network every other
     // site would keep a recurring cron entry with no callback behind it. This loop already runs per site.
